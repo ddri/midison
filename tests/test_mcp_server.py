@@ -290,6 +290,8 @@ def test_list_tools_returns_all_tools():
         "suggest_next_chord",
         "generate_song_structure",
         "list_vibes",
+        "analyze_midi",
+        "reharmonize",
     }
     # Schemas are non-trivial.
     schemas = {t.name: t.input_schema for t in tools}
@@ -673,3 +675,63 @@ def test_handle_generate_midi_progression_with_vibe(isolated_config_dir, tmp_pat
     assert "filepath" in res
     assert Path(res["filepath"]).exists()
     assert len(res["resolved"]) == 4
+
+
+def test_handle_analyze_midi(tmp_path):
+    gen = mcp_server.handle_generate_midi_progression(
+        {
+            "key_center": "Bb",
+            "scale_type": "major",
+            "bpm": 90,
+            "chords": [
+                {"numeral": n, "duration_beats": 4} for n in ("ii7", "V7", "Imaj7")
+            ],
+        }
+    )
+    result = mcp_server.handle_analyze_midi({"file_path": gen["filepath"]})
+    assert result["status"] == "success"
+    assert result["key_center"] == "Bb"
+    assert result["progression"] == "ii7 - V7 - Imaj7"
+    assert result["bpm"] == pytest.approx(90, abs=0.5)
+    assert [c["chord_name"] for c in result["analysis"]] == ["Cm7", "F7", "Bbmaj7"]
+
+
+def test_handle_analyze_midi_forced_key(tmp_path):
+    gen = mcp_server.handle_generate_midi_progression(
+        {
+            "key_center": "C",
+            "scale_type": "major",
+            "bpm": 90,
+            "chords": [{"numeral": "I", "duration_beats": 4}],
+        }
+    )
+    result = mcp_server.handle_analyze_midi(
+        {"file_path": gen["filepath"], "key_center": "G", "scale_type": "major"}
+    )
+    assert result["progression"] == "IV"
+
+
+def test_handle_analyze_midi_requires_path():
+    with pytest.raises(ValueError, match="file_path"):
+        mcp_server.handle_analyze_midi({})
+
+
+def test_handle_reharmonize():
+    result = mcp_server.handle_reharmonize(
+        {
+            "progression": "ii7 - V7 - Imaj7",
+            "key_center": "C",
+            "techniques": ["tritone_sub", "backdoor"],
+        }
+    )
+    assert result["status"] == "success"
+    by = {r["technique"]: r for r in result["reharmonizations"]}
+    assert by["tritone_sub"]["progression"] == "ii7 - bII7 - Imaj7"
+    assert by["backdoor"]["progression"] == "iv7 - bVII7 - Imaj7"
+    assert by["tritone_sub"]["explanation"]
+
+
+def test_handle_reharmonize_reports_when_nothing_applies():
+    result = mcp_server.handle_reharmonize({"progression": "I"})
+    assert result["reharmonizations"] == []
+    assert result["message"]

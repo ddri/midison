@@ -4,6 +4,8 @@ Command-line interface for midison: generate MIDI chord progressions directly.
 Usage:
     midison "ii7 - V7 - Imaj7"
     midison "ii7:2 - V7:2 - Imaj7:4" -k G --bpm 100 --pattern arpeggio_up --voice-lead
+    midison analyze sketch.mid
+    midison reharmonize "ii7 - V7 - Imaj7" -k C --technique coltrane
 """
 
 from __future__ import annotations
@@ -36,6 +38,15 @@ VALID_VOICINGS: tuple[VoicingName, ...] = (
     "spread",
 )
 VALID_PATTERNS: tuple[PatternName, ...] = tuple(list_grooves())
+# Mirrors midison.reharmonize.TECHNIQUES (which imports this module).
+REHARMONIZE_TECHNIQUES = (
+    "tritone_sub",
+    "backdoor",
+    "ii_v_insertion",
+    "modal_interchange",
+    "secondary_dominants",
+    "coltrane",
+)
 
 
 def parse_progression_string(
@@ -288,6 +299,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="List all available multi-section song templates",
     )
     parser.add_argument(
+        "--analyze",
+        metavar="MIDI_FILE",
+        type=Path,
+        help="Analyse a .mid file: key, chords with timing, and Roman numerals (key detected unless -k/-m given)",
+    )
+    parser.add_argument(
+        "--resolution",
+        type=float,
+        default=1.0,
+        help="Chord-change grid in beats for --analyze (default: 1.0)",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print --analyze results as JSON",
+    )
+    parser.add_argument(
+        "--reharmonize",
+        action="store_true",
+        help="Reharmonize the progression with named techniques (tritone sub, backdoor, Coltrane, ...)",
+    )
+    parser.add_argument(
+        "--technique",
+        action="append",
+        choices=REHARMONIZE_TECHNIQUES,
+        help="Limit --reharmonize to this technique (repeatable)",
+    )
+    parser.add_argument(
         "-f",
         "--filename",
         help="Output filename without .mid extension",
@@ -309,6 +348,10 @@ def main(argv: list[str] | None = None) -> int:
             raw_args = ["--song"] + raw_args[1:]
         elif subcmd == "vibe":
             raw_args = ["--vibe"] + raw_args[1:]
+        elif subcmd in ("analyze", "analyse"):
+            raw_args = ["--analyze"] + raw_args[1:]
+        elif subcmd in ("reharmonize", "reharmonise", "reharm"):
+            raw_args = raw_args[1:] + ["--reharmonize"]
 
     parser = build_parser()
     args = parser.parse_args(raw_args)
@@ -435,6 +478,15 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
         print()
         return 0
+
+    key_given = any(k in raw_args for k in ("-k", "--key"))
+    mode_given = any(m in raw_args for m in ("-m", "--mode"))
+
+    if args.analyze:
+        return _run_analyze(args, key_given, mode_given)
+
+    if args.reharmonize:
+        return _run_reharmonize(args)
 
     if args.suggest:
         if not args.progression:
@@ -655,6 +707,90 @@ def main(argv: list[str] | None = None) -> int:
             f"  {i:<3} {r['numeral']:<10} {r['start_beat']:<7.1f} {r['duration_beats']:<6.1f} "
             f"{r['voicing']:<10} {r.get('pattern', 'block'):<12} {notes_str}"
         )
+    print()
+    return 0
+
+
+def _run_analyze(args: argparse.Namespace, key_given: bool, mode_given: bool) -> int:
+    from midison.analyze import analyze_midi_file
+
+    try:
+        result = analyze_midi_file(
+            args.analyze,
+            key_center=args.key if key_given else None,
+            scale_type=args.scale_type if mode_given else None,
+            resolution_beats=args.resolution,
+        )
+    except Exception as e:
+        print(f"Error analysing MIDI: {e}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        import json
+
+        print(json.dumps(result.to_dict(), indent=2))
+        return 0
+
+    tempo = f" | {result.bpm:g} BPM" if result.bpm else ""
+    detected = "" if key_given else f" (confidence {result.key_confidence:.2f})"
+    print(f"\n🔎 Analysis of {args.analyze}")
+    print(
+        f"  Key: {result.key_center} {result.scale_type}{detected}{tempo} | {result.time_signature}"
+    )
+    if result.alternative_keys and not key_given:
+        alts = ", ".join(
+            f"{k['key_center']} {k['scale_type']}" for k in result.alternative_keys
+        )
+        print(f"  Also plausible: {alts}")
+    print(f"\n  Progression: {result.progression}\n")
+    header = f"  {'#':<3} {'Numeral':<10} {'Chord':<10} {'Start':<7} {'Dur':<6} {'Bass':<5} {'Notes'}"
+    print(header)
+    print("  " + "-" * 60)
+    for i, c in enumerate(result.chords, 1):
+        print(
+            f"  {i:<3} {c.numeral:<10} {c.chord_name:<10} {c.start_beat:<7g} "
+            f"{c.duration_beats:<6g} {c.bass:<5} {' '.join(c.pitch_classes)}"
+        )
+    for w in result.warnings:
+        print(f"\n  Note: {w}")
+    print(
+        f'\n  Next: midison suggest "{result.progression}" -k {result.key_center} -m {result.scale_type}\n'
+    )
+    return 0
+
+
+def _run_reharmonize(args: argparse.Namespace) -> int:
+    from midison.reharmonize import reharmonize
+
+    if not args.progression:
+        print(
+            "Error: Progression required. E.g. midison reharmonize 'ii7 - V7 - Imaj7' -k C",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        parse_pitch_class(args.key)
+        results = reharmonize(
+            args.progression,
+            key_center=args.key,
+            scale_type=args.scale_type,
+            techniques=args.technique,
+        )
+    except Exception as e:
+        print(f"Error reharmonizing progression: {e}", file=sys.stderr)
+        return 1
+
+    print(
+        f"\n🎷 Reharmonizations of '{args.progression}' ({args.key} {args.scale_type}):"
+    )
+    if not results:
+        print("\n  No technique applies to this progression.\n")
+        return 0
+    for r in results:
+        print(f"\n  • {r.title} [{r.technique}] - {r.mood_descriptor}")
+        print(f"    {r.progression}")
+        print(f"    {' - '.join(r.chord_names)}")
+        print(f"    {r.explanation}")
     print()
     return 0
 

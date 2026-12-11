@@ -319,3 +319,66 @@ class TestCliMain:
         assert "Generated Song Arrangement: City Pop" in captured.out
         assert "Verse" in captured.out
         assert "Chorus" in captured.out
+
+
+class TestAnalyzeAndReharmonizeCli:
+    def _make(self, tmp_path):
+        main(
+            [
+                "ii7 - V7 - Imaj7",
+                "-k",
+                "Eb",
+                "--output-dir",
+                str(tmp_path),
+                "-f",
+                "two_five_one",
+            ]
+        )
+        return tmp_path / "two_five_one.mid"
+
+    def test_analyze_subcommand(self, capsys, tmp_path):
+        midi = self._make(tmp_path)
+        capsys.readouterr()
+        assert main(["analyze", str(midi)]) == 0
+        out = capsys.readouterr().out
+        assert "Eb major" in out
+        assert "ii7 - V7 - Imaj7" in out
+        assert "Fm7" in out
+
+    def test_analyze_json(self, capsys, tmp_path):
+        import json
+
+        midi = self._make(tmp_path)
+        capsys.readouterr()
+        assert main(["analyze", str(midi), "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["progression"] == "ii7 - V7 - Imaj7"
+
+    def test_analyze_with_forced_key(self, capsys, tmp_path):
+        midi = self._make(tmp_path)
+        capsys.readouterr()
+        assert main(["analyze", str(midi), "-k", "Bb"]) == 0
+        out = capsys.readouterr().out
+        assert "Bb major" in out
+        assert "v7 - V7/IV - IVmaj7" in out
+
+    def test_analyze_missing_file(self, capsys, tmp_path):
+        assert main(["analyze", str(tmp_path / "missing.mid")]) == 1
+        assert "not found" in capsys.readouterr().err
+
+    def test_reharmonize_subcommand(self, capsys):
+        assert main(["reharmonize", "ii7 - V7 - Imaj7", "-k", "C"]) == 0
+        out = capsys.readouterr().out
+        assert "Tritone substitution" in out
+        assert "ii7 - bII7 - Imaj7" in out
+        assert "Db7" in out
+
+    def test_reharmonize_technique_filter(self, capsys):
+        assert main(["reharmonize", "ii7 - V7 - Imaj7", "--technique", "backdoor"]) == 0
+        out = capsys.readouterr().out
+        assert "Backdoor" in out
+        assert "Tritone" not in out
+
+    def test_reharmonize_bad_numeral(self, capsys):
+        assert main(["reharmonize", "ii7 - Q - I"]) == 1
+        assert "Error" in capsys.readouterr().err

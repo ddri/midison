@@ -28,6 +28,8 @@ EXPECTED_TOOLS = {
     "suggest_next_chord",
     "generate_song_structure",
     "list_vibes",
+    "analyze_midi",
+    "reharmonize",
 }
 
 
@@ -174,3 +176,78 @@ def test_server_survives_errors(client):
     call(client, "suggest_next_chord", {})
     result = call(client, "list_vibes", {})
     assert not result.get("isError")
+
+
+def test_analyze_round_trips_a_generated_file(client, tmp_path):
+    gen = call(
+        client,
+        "generate_midi_progression",
+        {
+            "key_center": "F",
+            "scale_type": "major",
+            "bpm": 96,
+            "chords": [
+                {"numeral": n, "duration_beats": 4} for n in ("ii7", "V7", "Imaj7")
+            ],
+        },
+    )
+    midi = json.loads(gen["content"][0]["text"])["filepath"]
+    result = call(client, "analyze_midi", {"file_path": midi})
+    assert not result.get("isError"), result
+    payload = json.loads(result["content"][0]["text"])
+    assert payload["key_center"] == "F"
+    assert payload["progression"] == "ii7 - V7 - Imaj7"
+
+    # The analysis feeds straight back into the Harmonic Navigator.
+    nav = call(
+        client,
+        "suggest_next_chord",
+        {
+            "current_progression": payload["progression"],
+            "key_center": payload["key_center"],
+            "scale_type": payload["scale_type"],
+        },
+    )
+    assert not nav.get("isError"), nav
+
+
+def test_analyze_missing_file_is_a_tool_error(client, tmp_path):
+    result = call(client, "analyze_midi", {"file_path": str(tmp_path / "no.mid")})
+    assert result["isError"] is True
+    assert "not found" in result["content"][0]["text"]
+
+
+def test_reharmonize_output_feeds_generate(client):
+    result = call(
+        client,
+        "reharmonize",
+        {"progression": "ii7 - V7 - Imaj7", "key_center": "C"},
+    )
+    assert not result.get("isError"), result
+    payload = json.loads(result["content"][0]["text"])
+    techniques = {r["technique"] for r in payload["reharmonizations"]}
+    assert {"tritone_sub", "backdoor", "coltrane"} <= techniques
+    coltrane = next(
+        r for r in payload["reharmonizations"] if r["technique"] == "coltrane"
+    )
+    gen = call(
+        client,
+        "generate_midi_progression",
+        {
+            "key_center": "C",
+            "scale_type": "major",
+            "bpm": 120,
+            "chords": coltrane["chords"],
+        },
+    )
+    assert not gen.get("isError"), gen
+
+
+def test_reharmonize_bad_technique_is_a_validation_error(client):
+    result = call(
+        client,
+        "reharmonize",
+        {"progression": "ii7 - V7 - Imaj7", "techniques": ["nope"]},
+    )
+    assert result["isError"] is True
+    assert result["content"][0]["text"].startswith("Input validation error:")
