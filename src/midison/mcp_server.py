@@ -38,6 +38,7 @@ from midison.midi_writer import (
     generate,
 )
 from midison.miditool import install_m4l_device
+from midison.parts import BASS_STYLES, PARTS_OUTPUTS
 from midison.stream import stream_progression
 from midison.theory import MODE_INTERVALS, parse_pitch_class
 
@@ -249,6 +250,40 @@ GENERATE_MIDI_PROGRESSION_SCHEMA = {
                 "When provided, automatically resolves the progression, scale, BPM, and groove if omitted."
             ),
         },
+        "bass": {
+            "type": "string",
+            "enum": list(BASS_STYLES),
+            "description": (
+                "Add a bassline that follows the chords, on MIDI channel 2. Omit for no bass. "
+                "'root' — the chord's bass note once per bar. "
+                "'root_fifth' — half notes alternating bass note and fifth. "
+                "'octave' — driving eighths jumping an octave (disco, house). "
+                "'walking' — a note per beat with chord tones and an approach note "
+                "(chromatic, scale step or dominant) into the next chord (jazz, swing). "
+                "'pedal' — the key's tonic held under every chord. "
+                "Every style except pedal plays slash basses ('IV/1', 'V/B') and named "
+                "inversions ('I6', 'V64') on the downbeat. Pairs well with rootless: true."
+            ),
+        },
+        "melody": {
+            "type": "boolean",
+            "default": False,
+            "description": (
+                "Add a simple sketch topline on MIDI channel 3: chord tones on strong "
+                "beats, scale-wise passing or neighbour tones on weak beats. Seeded, "
+                "so the same seed gives the same line. A starting idea, not a finished melody."
+            ),
+        },
+        "parts_output": {
+            "type": "string",
+            "enum": list(PARTS_OUTPUTS),
+            "default": "tracks",
+            "description": (
+                "Where bass/melody go in the file output: 'tracks' adds named tracks to the "
+                "same .mid; 'files' writes '<name>_bass.mid' and '<name>_melody.mid' next to "
+                "an unchanged chords .mid."
+            ),
+        },
     },
 }
 
@@ -378,6 +413,22 @@ SEND_TO_ABLETON_SCHEMA = {
             "default": True,
             "description": "Whether to immediately launch/play the clip in Ableton after injecting.",
         },
+        "bass_track_index": {
+            "type": "integer",
+            "minimum": 0,
+            "description": (
+                "Ableton track (0-indexed) for the bass part, in the same clip slot. "
+                "Without it the bass is written to the .mid backup only, never to Live."
+            ),
+        },
+        "melody_track_index": {
+            "type": "integer",
+            "minimum": 0,
+            "description": (
+                "Ableton track (0-indexed) for the melody part, in the same clip slot. "
+                "Without it the melody is written to the .mid backup only, never to Live."
+            ),
+        },
         "auto_sync": {
             "type": "boolean",
             "default": True,
@@ -436,7 +487,9 @@ async def list_tools() -> list[Tool]:
                 "metadata (per-chord pitches, voicing, inversion), and total duration. "
                 "Handles secondary dominants, modal mixture, half-diminished chords, "
                 "alterations, and five voicing styles — see the inputSchema for the full grammar. "
-                "Default octave 3 and max_octave 5 keep chords in a comfortable piano register."
+                "Default octave 3 and max_octave 5 keep chords in a comfortable piano register. "
+                "Optionally adds a bassline (bass) and a sketch melody (melody) that follow "
+                "the chords, as extra tracks or separate files."
             ),
             inputSchema=GENERATE_MIDI_PROGRESSION_SCHEMA,
         ),
@@ -552,6 +605,7 @@ def handle_generate_midi_progression(arguments: dict) -> dict:
         "sidecar_path": str(result.sidecar_path),
         "resolved": result.resolved,
         "total_beats": result.total_beats,
+        **({"parts": result.parts} if result.parts else {}),
     }
 
 
@@ -651,6 +705,15 @@ def _build_generation_request(arguments: dict) -> GenerationRequest:
             )
         )
 
+    bass = arguments.get("bass")
+    if bass is not None and bass not in BASS_STYLES:
+        raise ValueError(f"Invalid bass: {bass!r}. Valid options: {list(BASS_STYLES)}")
+    parts_output = arguments.get("parts_output", "tracks")
+    if parts_output not in PARTS_OUTPUTS:
+        raise ValueError(
+            f"Invalid parts_output: {parts_output!r}. Valid options: {list(PARTS_OUTPUTS)}"
+        )
+
     humanize_raw = arguments.get("humanize") or {}
     humanize = HumanizeSpec(
         velocity_range=int(humanize_raw.get("velocity_range", 0)),
@@ -672,6 +735,9 @@ def _build_generation_request(arguments: dict) -> GenerationRequest:
         filename=arguments.get("filename"),
         prompt_context=arguments.get("prompt_context"),
         generation_notes=arguments.get("generation_notes"),
+        bass=bass,
+        melody=bool(arguments.get("melody", False)),
+        parts_output=parts_output,
     )
 
 
@@ -729,6 +795,11 @@ def handle_send_to_ableton(arguments: dict) -> dict:
     fire = bool(arguments.get("fire", True))
 
     request = _build_generation_request(arguments)
+    part_tracks = {
+        name: int(arguments[f"{name}_track_index"])
+        for name in ("bass", "melody")
+        if arguments.get(f"{name}_track_index") is not None
+    }
 
     result = client.inject_progression(
         request,
@@ -736,6 +807,7 @@ def handle_send_to_ableton(arguments: dict) -> dict:
         clip_index=clip_index,
         fire=fire,
         sync_session=False,
+        part_tracks=part_tracks,
     )
     result["session_synced"] = session_synced
     if session_state and getattr(session_state, "connected", False) is True:
@@ -761,7 +833,13 @@ def handle_stream_to_midi_port(arguments: dict) -> dict:
         "status": "success",
         "port": port_name,
         "bpm": request.bpm,
-        "notes_streamed": len(resolved.notes),
+        "notes_streamed": len(resolved.notes)
+        + sum(len(p.notes) for p in resolved.parts),
+        **(
+            {"parts": {p.name: f"channel {p.channel + 1}" for p in resolved.parts}}
+            if resolved.parts
+            else {}
+        ),
         "total_beats": resolved.total_beats,
         "chords": [m["numeral"] for m in resolved.resolved_metadata],
     }

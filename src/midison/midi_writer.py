@@ -14,8 +14,10 @@ from pathlib import Path
 
 import mido
 
-from midison.events import _calc_velocity, resolve_chords
+from midison.events import TimedNote, _calc_velocity, resolve_chords
 from midison.grooves import get_groove, select_voices, tile_groove_pulses
+from midison.parts import PARTS_OUTPUTS, Part, resolve_parts
+from midison.theory import midi_note_name
 from midison.voicings import VoicingName
 
 TICKS_PER_BEAT = 480  # standard PPQN
@@ -57,6 +59,11 @@ class GenerationRequest:
     prompt_context: str | None = None
     generation_notes: str | None = None
     max_octave: int = 5
+    # Extra parts that follow the chords (see midison.parts). Off by default,
+    # and when off the .mid bytes are exactly what they were before parts.
+    bass: str | None = None  # 'root' | 'root_fifth' | 'octave' | 'walking' | 'pedal'
+    melody: bool = False
+    parts_output: str = "tracks"  # 'tracks' (same .mid) | 'files' (one .mid per part)
 
 
 @dataclass
@@ -65,6 +72,7 @@ class GenerationResult:
     sidecar_path: Path
     resolved: list[dict]
     total_beats: float
+    parts: list[dict] = field(default_factory=list)
 
 
 def generate(request: GenerationRequest, output_dir: Path) -> GenerationResult:
@@ -76,9 +84,16 @@ def generate(request: GenerationRequest, output_dir: Path) -> GenerationResult:
     output_dir.mkdir(parents=True, exist_ok=True)
     generated_at = datetime.now(UTC)
 
+    if request.parts_output not in PARTS_OUTPUTS:
+        raise ValueError(
+            f"Invalid parts_output: {request.parts_output!r}. "
+            f"Valid options: {list(PARTS_OUTPUTS)}"
+        )
+
     rng = random.Random(request.seed) if request.seed is not None else random.Random()  # nosec B311
 
     resolved = resolve_chords(request)
+    parts = resolve_parts(request, resolved)
 
     # Write the MIDI file.
     filename = request.filename or _auto_filename(request, generated_at)
@@ -189,12 +204,34 @@ def generate(request: GenerationRequest, output_dir: Path) -> GenerationResult:
             track.append(mido.Message("note_off", note=note, velocity=0, time=delta))
         prev_tick = abs_tick
 
+    part_info: list[dict] = []
+    for part in parts:
+        info = {
+            "name": part.name,
+            "style": part.style,
+            "midi_channel": part.channel + 1,
+            "notes": [midi_note_name(n.pitch) for n in part.notes],
+        }
+        part_track = _render_part_track(part, request, ticks_per_ms)
+        if request.parts_output == "files":
+            part_mid = mido.MidiFile(ticks_per_beat=TICKS_PER_BEAT)
+            part_mid.tracks.append(_meta_track(request) + part_track)
+            part_path = midi_path.with_name(f"{midi_path.stem}_{part.name}.mid")
+            part_mid.save(part_path)
+            info["file"] = str(part_path)
+        else:
+            mid.tracks.append(part_track)
+            info["track"] = len(mid.tracks)  # 1-based, as a DAW shows it
+        part_info.append(info)
+
     mid.save(midi_path)
 
     # Sidecar.
     sidecar_path = midi_path.with_suffix(".md")
     sidecar_path.write_text(
-        _render_sidecar(request, resolved.metadata, midi_path.name, generated_at)
+        _render_sidecar(
+            request, resolved.metadata, midi_path.name, generated_at, part_info
+        )
     )
 
     return GenerationResult(
@@ -202,7 +239,72 @@ def generate(request: GenerationRequest, output_dir: Path) -> GenerationResult:
         sidecar_path=sidecar_path,
         resolved=resolved.metadata,
         total_beats=resolved.total_beats,
+        parts=part_info,
     )
+
+
+def _meta_track(request: GenerationRequest) -> mido.MidiTrack:
+    """Tempo + time signature, for a part written to its own file."""
+    num, den = (int(x) for x in request.time_signature.split("/"))
+    return mido.MidiTrack(
+        [
+            mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(request.bpm), time=0),
+            mido.MetaMessage(
+                "time_signature",
+                numerator=num,
+                denominator=den,
+                clocks_per_click=24,
+                notated_32nd_notes_per_beat=8,
+                time=0,
+            ),
+        ]
+    )
+
+
+def _render_part_track(
+    part: Part, request: GenerationRequest, ticks_per_ms: float
+) -> mido.MidiTrack:
+    """Render a part's TimedNotes as a named track on the part's channel.
+
+    Pitches, beats and velocities come straight from the part, exactly as the
+    live outputs play them; only timing humanize is file-specific, drawn from
+    the part's own seeded stream so it never shifts the chord track.
+    """
+    seed = request.seed
+    timing_rng = (
+        random.Random(f"{seed}:{part.name}:timing")  # nosec B311
+        if seed is not None
+        else random.Random()  # nosec B311
+    )
+    events: list[tuple[int, int, str, TimedNote]] = []
+    for n in part.notes:
+        offset = _calc_timing_offset(request.humanize, timing_rng, ticks_per_ms)
+        on_tick = max(0, round(n.start_beat * TICKS_PER_BEAT) + offset)
+        off_tick = max(
+            on_tick + 1,
+            round((n.start_beat + n.duration_beats) * TICKS_PER_BEAT) + offset,
+        )
+        events.append((on_tick, 1, "on", n))
+        events.append((off_tick, 0, "off", n))
+    events.sort(key=lambda e: (e[0], e[1]))
+
+    track = mido.MidiTrack()
+    track.append(mido.MetaMessage("track_name", name=part.name.capitalize(), time=0))
+    prev_tick = 0
+    for tick, _ord, etype, n in events:
+        msg_type = "note_on" if etype == "on" else "note_off"
+        velocity = n.velocity if etype == "on" else 0
+        track.append(
+            mido.Message(
+                msg_type,
+                channel=n.channel,
+                note=n.pitch,
+                velocity=velocity,
+                time=tick - prev_tick,
+            )
+        )
+        prev_tick = tick
+    return track
 
 
 def _calc_timing_offset(
@@ -238,6 +340,7 @@ def _render_sidecar(
     resolved: list[dict],
     midi_filename: str,
     generated_at: datetime,
+    parts: list[dict] | None = None,
 ) -> str:
     """Render the human-readable .md sidecar."""
     lines: list[str] = []
@@ -285,5 +388,22 @@ def _render_sidecar(
             f"{r['duration_beats']} | {r['voicing']} | {r.get('pattern', 'block')} | {notes_str} |"
         )
     lines.append("")
+
+    if parts:
+        lines.append("## Parts")
+        lines.append("")
+        for p in parts:
+            where = (
+                f"file `{Path(p['file']).name}`"
+                if "file" in p
+                else f"track {p['track']}"
+            )
+            label = "Bass" if p["name"] == "bass" else "Melody"
+            lines.append(
+                f"- **{label}** ({p['style']}): {where}, channel {p['midi_channel']}, "
+                f"{len(p['notes'])} notes"
+            )
+            lines.append(f"  - {' '.join(p['notes'])}")
+        lines.append("")
 
     return "\n".join(lines)
