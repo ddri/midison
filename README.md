@@ -45,7 +45,7 @@ uv pip install -e ".[dev]"
 uv run pytest
 ```
 
-280 tests covering the parser, slash chords, chord builder, voicings, voice leading, grooves, harmonic suggestions, multi-section song architectures, vibes, virtual MIDI streaming, AbletonOSC injection, Live 12 MIDI Tools, MIDI writer, config, CLI, and MCP server.
+Tests cover the parser, slash chords, chord builder, voicings, voice leading, grooves, harmonic suggestions, MIDI analysis (including generate-then-analyse round trips), reharmonization, multi-section song architectures, vibes, virtual MIDI streaming, AbletonOSC injection, Live 12 MIDI Tools, MIDI writer, config, CLI, and MCP server.
 
 ## Command-line interface
 
@@ -57,6 +57,15 @@ midison "ii7 - V7 - Imaj7"
 
 # Harmonic Navigator: recommend next chords from a progression
 midison suggest "ii7 - V7" -k C
+
+# Analyse an existing .mid file: key, chords with timing, Roman numerals
+midison analyze ~/Music/sketch.mid
+midison analyze ~/Music/sketch.mid -k Eb --json   # force the key, machine-readable
+
+# Reharmonize: tritone subs, backdoor ii-V, ii-V insertion, modal interchange,
+# secondary dominants, Coltrane substitutions
+midison reharmonize "ii7 - V7 - Imaj7" -k C
+midison reharmonize "Imaj7 - vi7 - ii7 - V7" -k F --technique coltrane
 
 # Emotion & Genre Vibe translation: generate from a musical vibe or mood
 midison vibe melancholy_city_pop
@@ -165,12 +174,14 @@ If you installed with `uv tool install` or pip, you can use `"command": "midison
 }
 ```
 
-Restart your MCP host after configuring. The nine tools will appear.
+Restart your MCP host after configuring. The eleven tools will appear.
 
 ### Tools
 
 * **`generate_midi_progression`**: Generates a `.mid` file and `.md` sidecar from a Roman numeral progression or an emotional vibe.
 * **`suggest_next_chord`**: Harmonic Navigator: suggests 4-6 musically compelling next chords across 5 pathways (diatonic, secondary dominants, modal mixture, tritone substitution, chromatic passing) with explanations.
+* **`analyze_midi`**: Reads an existing `.mid` file and returns the detected key and mode (with confidence and runner-up keys), the chord sequence with start beat and duration, chord names, inversions, and Roman numerals in Midison's grammar. `progression` feeds straight into `suggest_next_chord` or `reharmonize`; `chords` feeds straight into `generate_midi_progression`.
+* **`reharmonize`**: Rewrites a Roman numeral progression with named techniques (tritone substitution, backdoor ii-V, ii-V insertion, modal interchange, secondary dominants, Coltrane substitutions), each with a one-line explanation. Every result is valid `generate_midi_progression` input and keeps the original length.
 * **`generate_song_structure`**: Generates a complete multi-section song arrangement (Verse, Pre-Chorus, Chorus, Bridge) from curated templates, with optional scene injection into Ableton Live.
 * **`list_vibes`**: Explores and searches the Emotion & Genre Vibe catalog (City Pop, Lofi, Neo-Soul, Dark Cinematic, Gospel, etc.).
 * **`get_ableton_session_state`**: Queries active Ableton Live session tempo, time signature, selected track, and clip slot.
@@ -307,6 +318,9 @@ Supported modes: major, minor, dorian, phrygian, lydian, mixolydian, locrian, ha
 src/midison/
 ├── theory.py         # Roman numeral parser, modes, slash chords, chord builder
 ├── suggest.py        # Harmonic Navigator & next chord recommender
+├── analyze.py        # MIDI analysis: key detection, chord segmentation, numerals
+├── reharmonize.py    # Named reharmonization techniques
+├── chordtypes.py     # Chord vocabulary + numeral rendering shared by the two above
 ├── song.py           # Multi-section song architecture & Ableton scene sync
 ├── vibes.py          # Emotion & genre vibe translation engine
 ├── voicings.py       # Voicing transformations (close, drop2, drop3, drop2and4, spread)
@@ -318,7 +332,7 @@ src/midison/
 ├── miditool.py       # Ableton Live 12 native dictionary formatter and AMXD builder
 ├── midi_writer.py    # MIDI output, sidecar generation, generation pipeline
 ├── cli.py            # Standalone one-shot CLI generator and installer
-├── mcp_server.py     # MCP stdio server with 9 production tools
+├── mcp_server.py     # MCP stdio server with 11 production tools
 ├── corpus.py         # Audition corpus CLI
 └── config.py         # Persistent config (~/.midison/config.json)
 ```

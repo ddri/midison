@@ -6,6 +6,9 @@ Transport: stdio (for use from Claude Desktop or any MCP host).
 Exposes:
   - generate_midi_progression: render a Roman numeral progression to MIDI.
   - set_output_directory: persist the output directory to ~/.midison/config.json.
+  - analyze_midi: detect key, chords and Roman numerals in an existing .mid file.
+  - reharmonize: alternative versions of a progression by named technique.
+  (plus the Ableton, streaming, Harmonic Navigator, song and vibe tools below)
 """
 
 from __future__ import annotations
@@ -38,6 +41,7 @@ from midison.midi_writer import (
     generate,
 )
 from midison.miditool import install_m4l_device
+from midison.reharmonize import TECHNIQUE_INFO, TECHNIQUES
 from midison.stream import stream_progression
 from midison.theory import MODE_INTERVALS, parse_pitch_class
 
@@ -423,6 +427,78 @@ INSTALL_ABLETON_INTEGRATIONS_SCHEMA = {
     },
 }
 
+ANALYZE_MIDI_SCHEMA = {
+    "type": "object",
+    "required": ["file_path"],
+    "properties": {
+        "file_path": {
+            "type": "string",
+            "description": (
+                "Absolute or ~-prefixed path to a .mid file (a chord part, a piano "
+                "sketch, or a file Midison generated). Drum channel 10 is ignored."
+            ),
+        },
+        "key_center": {
+            "type": "string",
+            "description": (
+                "Optional tonic to analyse against, e.g. 'C', 'Eb', 'F#'. Omit to "
+                "detect the key (Krumhansl-Kessler profiles re-ranked by harmony)."
+            ),
+        },
+        "scale_type": {
+            "type": "string",
+            "enum": sorted(MODE_INTERVALS.keys()),
+            "description": (
+                "Optional mode to analyse against. Omit to choose between major "
+                "and minor automatically."
+            ),
+        },
+        "resolution_beats": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "default": 1.0,
+            "description": (
+                "Grid for chord changes in beats (default 1). Off-grid block "
+                "chord attacks are found regardless; use 0.5 for fast changes."
+            ),
+        },
+    },
+}
+
+REHARMONIZE_SCHEMA = {
+    "type": "object",
+    "required": ["progression"],
+    "properties": {
+        "progression": {
+            "type": "string",
+            "description": (
+                "Roman numeral progression, optionally with beats per chord: "
+                "'ii7 - V7 - Imaj7' or 'ii7:2 - V7:2 - Imaj7:4' (default 4 beats)."
+            ),
+        },
+        "key_center": {
+            "type": "string",
+            "default": "C",
+            "description": "Tonic note name, e.g. 'C', 'Eb', 'F#'.",
+        },
+        "scale_type": {
+            "type": "string",
+            "enum": sorted(MODE_INTERVALS.keys()),
+            "default": "major",
+            "description": "Scale/mode of the key.",
+        },
+        "techniques": {
+            "type": "array",
+            "items": {"type": "string", "enum": list(TECHNIQUES)},
+            "uniqueItems": True,
+            "description": (
+                "Optional subset of techniques; all by default. "
+                + " ".join(f"'{k}': {v.title}." for k, v in TECHNIQUE_INFO.items())
+            ),
+        },
+    },
+}
+
 
 async def list_tools() -> list[Tool]:
     return [
@@ -511,6 +587,30 @@ async def list_tools() -> list[Tool]:
                 "voicing, tempo, and groove recommendations."
             ),
             inputSchema=LIST_VIBES_SCHEMA,
+        ),
+        Tool(
+            name="analyze_midi",
+            description=(
+                "Analyse an existing .mid file: detect the key and mode, the chord "
+                "sequence with start beat and duration, lead-sheet chord names, "
+                "inversions, and Roman numerals in Midison's grammar. 'progression' "
+                "can be passed straight to suggest_next_chord (with key_center and "
+                "scale_type) or reharmonize, and 'chords' straight to "
+                "generate_midi_progression."
+            ),
+            inputSchema=ANALYZE_MIDI_SCHEMA,
+        ),
+        Tool(
+            name="reharmonize",
+            description=(
+                "Reharmonize a Roman numeral progression with named techniques: "
+                "tritone substitution, backdoor ii-V, ii-V insertion, modal "
+                "interchange, secondary dominants and Coltrane substitutions. Returns "
+                "one version per technique that applies, each with a one-line "
+                "explanation, chord names, and a 'chords' list that is valid input "
+                "to generate_midi_progression. Total length is preserved."
+            ),
+            inputSchema=REHARMONIZE_SCHEMA,
         ),
     ]
 
@@ -896,6 +996,59 @@ def handle_list_vibes(arguments: dict) -> dict:
     }
 
 
+def handle_analyze_midi(arguments: dict) -> dict:
+    """Detect key, chords and Roman numerals in a .mid file."""
+    from midison.analyze import analyze_midi_file
+
+    if not arguments.get("file_path"):
+        raise ValueError("Missing required argument: file_path")
+    key = arguments.get("key_center")
+    if key is not None:
+        try:
+            parse_pitch_class(key)
+        except ValueError:
+            raise ValueError(f"Invalid key_center: {key!r}")
+    result = analyze_midi_file(
+        str(arguments["file_path"]),
+        key_center=key,
+        scale_type=arguments.get("scale_type"),
+        resolution_beats=float(arguments.get("resolution_beats", 1.0)),
+    )
+    return {"status": "success", **result.to_dict()}
+
+
+def handle_reharmonize(arguments: dict) -> dict:
+    """Return alternative versions of a progression by named technique."""
+    from midison.reharmonize import reharmonize
+
+    if "progression" not in arguments:
+        raise ValueError("Missing required argument: progression")
+    prog = str(arguments["progression"])
+    key = str(arguments.get("key_center", "C"))
+    scale = str(arguments.get("scale_type", "major"))
+    try:
+        parse_pitch_class(key)
+    except ValueError:
+        raise ValueError(f"Invalid key_center: {key!r}")
+    results = reharmonize(
+        prog, key_center=key, scale_type=scale, techniques=arguments.get("techniques")
+    )
+    payload: dict[str, Any] = {
+        "status": "success",
+        "progression": prog,
+        "key_center": key,
+        "scale_type": scale,
+        "reharmonizations": [r.to_dict() for r in results],
+    }
+    if not results:
+        payload["message"] = (
+            "None of the requested techniques applies to this progression "
+            "(they need dominants resolving by fifth, ii-V-I cadences, or chord "
+            "changes to approach)."
+        )
+    return payload
+
+
 # ---------------------------------------------------------------------------
 # MCP dispatcher
 # ---------------------------------------------------------------------------
@@ -921,6 +1074,10 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
         result = handle_generate_song_structure(arguments)
     elif name == "list_vibes":
         result = handle_list_vibes(arguments)
+    elif name == "analyze_midi":
+        result = handle_analyze_midi(arguments)
+    elif name == "reharmonize":
+        result = handle_reharmonize(arguments)
     else:
         raise ValueError(f"Unknown tool: {name}")
     return [TextContent(type="text", text=json.dumps(result, indent=2))]
