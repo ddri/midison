@@ -73,6 +73,12 @@ midison "I - V/7 - vi - I/5 - IV - I/3 - ii7 - V7" -k C --voice-lead
 # Pedal points (chord over tonic bass)
 midison "I - IV/1 - I - V/1 - I" -k C
 
+# Walking bass + sketch melody under rootless jazz voicings
+midison "ii7 - V7 - Imaj7 - vi7" -k F --rootless --bass walking --melody --seed 7
+
+# Bass and melody as separate .mid files next to the chords
+midison "i - VI - III - VII" -k A -m minor --bass octave --melody --parts-output files
+
 # Stream live into your armed Ableton synth via virtual MIDI port 'Midison'
 midison "ii7 - V7 - Imaj7" -k Eb -v drop2 -p bossa --play
 
@@ -190,6 +196,7 @@ Top-level optional fields:
 | `track_index` | `0` | *(send_to_ableton only)* Target Ableton track index (0 = Track 1). |
 | `clip_index` | `0` | *(send_to_ableton only)* Target Ableton clip slot index (0 = Slot 1). |
 | `fire` | `true` | *(send_to_ableton only)* Automatically launch/play the clip in Ableton after injection. |
+| `bass_track_index` / `melody_track_index` | — | *(send_to_ableton only)* Ableton track for the bass / melody clip, in the same slot. A part without a track index goes to the `.mid` backup only, never into Live. |
 | `octave` | `3` | Root octave. Octave 4 = Ableton's C3 (MIDI 60, middle C). Default 3 places roots one octave below middle C — a comfortable comping register. |
 | `max_octave` | `5` | Hard ceiling on chord register. Any chord whose lowest note sits above this octave is shifted down by whole octaves. Applied after voice leading. |
 | `time_signature` | `"4/4"` | Time signature as `"N/D"`. |
@@ -199,6 +206,9 @@ Top-level optional fields:
 | `filename` | auto | Output filename without `.mid`. Auto-generated from key + progression + timestamp if omitted. |
 | `prompt_context` | — | Written verbatim into the `.md` sidecar. Records what you asked for. |
 | `generation_notes` | — | Harmonic or stylistic notes about the choices made. Also written into the sidecar. |
+| `bass` | — | Add a bassline that follows the chords: `root`, `root_fifth`, `octave`, `walking` or `pedal`. See [Bass and melody](#bass-and-melody). |
+| `melody` | `false` | Add a seeded sketch topline built from chord tones and passing tones. |
+| `parts_output` | `"tracks"` | `"tracks"` adds Bass/Melody tracks to the same `.mid`; `"files"` writes `<name>_bass.mid` / `<name>_melody.mid` beside it. |
 
 Per-chord fields (inside the `chords` array):
 
@@ -248,6 +258,25 @@ Midison separates harmonic voicings from performance patterns. Pass `--pattern <
 | `waltz` | 3/4 meter comping: bass on beat 1, upper chord chops on beats 2 and 3. |
 | `comp_syncopated` | Syncopated comping pulses on beats 0.0, 1.5, and 3.0. |
 
+### Bass and melody
+
+Midison can add a bassline and a simple melody that follow the chords. Both are rule-based sketches to get a part moving, not finished performances. CLI: `--bass <style>`, `--melody`, `--parts-output tracks|files`. MCP: `bass`, `melody`, `parts_output` on `generate_midi_progression`, `send_to_ableton` and `stream_to_midi_port`.
+
+| Bass style | What it plays |
+|------------|---------------|
+| `root` | The chord's bass note, re-struck on every bar line. |
+| `root_fifth` | Half notes alternating the bass note and the chord's fifth (the root, when the fifth is already in the bass, as in `IV/1`). |
+| `octave` | Driving eighths jumping between the bass note and its octave. |
+| `walking` | A note per beat: the bass note on the downbeat, chord and scale tones in between, then an approach note (chromatic, scale step or the target's fifth) into the next chord. The last chord walks back to the first, so loops flow. |
+| `pedal` | The key's tonic, one note per bar, under every chord. |
+
+- **Slash chords and inversions.** Every style except `pedal` plays what's written in the bass: `I/3` puts E under C, `IV/1` puts C under F, `I6` and `V64` put the third and fifth down there. Inversions that `voice_lead` chooses only re-voice the keyboard part; the bass stays on the root.
+- **Melody.** Chord tones on strong beats (1 and 3 in 4/4, the downbeat in 3/4, and every chord change), stepping between them with scale-wise passing or neighbour tones on the weak beats, or holding. Over chromatic chords the scale bends to fit (G♯ replaces G over `V/vi`).
+- **Registers.** The bass sits under the chords (roots around G0–F♯1 in Ableton's naming, lower if the chords are low); the melody sits above them (around G3–E5). `max_octave` is a ceiling for both: a part that would sound above it moves down by whole octaves as a unit.
+- **Channels and output.** Chords stay on MIDI channel 1, bass is channel 2, melody channel 3. In the `.mid` they are named tracks; with `parts_output: "files"` the chords file is byte-for-byte what you'd get without parts. The sidecar lists each part and its notes.
+- **Seeds.** Each part draws from its own seeded random streams. The same seed gives the same lines; adding a part never changes the chords; turning humanize on changes velocities and timing, never which notes a part plays. With `bass` and `melody` off, seeded files are byte-identical to earlier releases.
+- **Live.** `stream_to_midi_port` / `--play` plays the parts on their channels, so you can route channel 2 and 3 to separate instruments. `send_to_ableton` / `--to-ableton` only writes a part into Live when you give it a track (`bass_track_index`, `--bass-track`), so it never overwrites a track you didn't name.
+
 ### Voicings
 
 | Name | Sound |
@@ -276,7 +305,7 @@ Explicit inversions (via numeral form (`V64`) or the `inversion` field) are pinn
 
 Every generation produces two files:
 
-- `<name>.mid` — the MIDI clip, one track, all chords
+- `<name>.mid` — the MIDI clip: the chords on track 1, plus Bass and Melody tracks when requested
 - `<name>.md` — the prompt context, generation notes, parameters, and a chord-by-chord table of resolved pitches, voicing, and inversion
 
 ### Logs
@@ -313,6 +342,7 @@ src/midison/
 ├── voice_leading.py  # Inversion + register optimisation
 ├── grooves.py        # Comping grooves and performance pattern engine
 ├── events.py         # Timed note event resolution (pitch, start_beat, duration, velocity)
+├── parts.py          # Bass and melody lines derived from the voiced chords
 ├── stream.py         # Real-time macOS CoreMIDI virtual port streaming
 ├── ableton.py        # AbletonOSC direct clip injection client and installer
 ├── miditool.py       # Ableton Live 12 native dictionary formatter and AMXD builder

@@ -24,6 +24,7 @@ from midison.midi_writer import (
     generate,
 )
 from midison.miditool import install_m4l_device, to_miditool_dict
+from midison.parts import BASS_STYLES, PARTS_OUTPUTS
 from midison.stream import stream_progression
 from midison.theory import MODE_INTERVALS, parse_pitch_class, parse_roman_numeral
 from midison.voicings import VoicingName
@@ -175,6 +176,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="Hard ceiling on chord register (default: 5)",
     )
     parser.add_argument(
+        "--bass",
+        choices=BASS_STYLES,
+        default=None,
+        help=(
+            "Add a bassline that follows the chords (MIDI channel 2): root, root_fifth, "
+            "octave, walking, or pedal (tonic held under every chord)"
+        ),
+    )
+    parser.add_argument(
+        "--melody",
+        action="store_true",
+        help="Add a simple seeded chord-tone topline (MIDI channel 3)",
+    )
+    parser.add_argument(
+        "--parts-output",
+        choices=PARTS_OUTPUTS,
+        default="tracks",
+        help=(
+            "Write bass/melody as extra tracks in the same .mid (default) "
+            "or as separate <name>_bass.mid / <name>_melody.mid files"
+        ),
+    )
+    parser.add_argument(
         "--humanize",
         action="store_true",
         help="Apply default velocity and timing humanization",
@@ -241,6 +265,18 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Ableton Live clip slot index for --to-ableton (default: active clip slot in Live, or 0)",
+    )
+    parser.add_argument(
+        "--bass-track",
+        type=int,
+        default=None,
+        help="Ableton track index for the bass part with --to-ableton (bass is not injected without it)",
+    )
+    parser.add_argument(
+        "--melody-track",
+        type=int,
+        default=None,
+        help="Ableton track index for the melody part with --to-ableton (melody is not injected without it)",
     )
     parser.add_argument(
         "--no-fire",
@@ -589,6 +625,9 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         voice_lead=args.voice_lead,
         filename=args.filename,
+        bass=args.bass,
+        melody=args.melody,
+        parts_output=args.parts_output,
     )
 
     if args.miditool_dict:
@@ -607,6 +646,14 @@ def main(argv: list[str] | None = None) -> int:
                 clip_index=target_clip,
                 fire=args.fire,
                 sync_session=False,
+                part_tracks={
+                    name: track
+                    for name, track in (
+                        ("bass", args.bass_track),
+                        ("melody", args.melody_track),
+                    )
+                    if track is not None
+                },
             )
             print("\n✓ Injected directly into Ableton Live:")
             print(f"  Track:        Track {target_track + 1} (idx {target_track})")
@@ -614,6 +661,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  Total Notes:  {injected['notes_count']}")
             print(f"  Duration:     {injected['total_beats']:.1f} beats")
             print(f"  Launched:     {'Yes' if args.fire else 'No'}")
+            for name, track in injected.get("parts", {}).items():
+                print(
+                    f"  {name.capitalize() + ':':<13} Track {track + 1} (idx {track})"
+                )
+            for name in injected.get("parts_not_injected", []):
+                print(
+                    f"  {name.capitalize() + ':':<13} file only "
+                    f"(pass --{name}-track to inject it)"
+                )
         except Exception as e:
             print(f"Error injecting into Ableton Live: {e}", file=sys.stderr)
             return 1
@@ -656,6 +712,14 @@ def main(argv: list[str] | None = None) -> int:
             f"{r['voicing']:<10} {r.get('pattern', 'block'):<12} {notes_str}"
         )
     print()
+    for part in result.parts:
+        where = f"file {part['file']}" if "file" in part else f"track {part['track']}"
+        print(
+            f"  {part['name'].capitalize()} ({part['style']}, {where}, "
+            f"channel {part['midi_channel']}): {' '.join(part['notes'])}"
+        )
+    if result.parts:
+        print()
     return 0
 
 

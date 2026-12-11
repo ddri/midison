@@ -104,12 +104,13 @@ def stream_notes(
 
     # Build sorted list of (time_sec, event_type, pitch, velocity)
     # Event types: "off" comes before "on" at the exact same timestamp
-    events: list[tuple[float, int, str, int, int]] = []
+    events: list[tuple[float, int, str, int, int, int]] = []
     for n in notes:
         on_sec = n.start_beat * seconds_per_beat
         off_sec = (n.start_beat + n.duration_beats) * seconds_per_beat
-        events.append((on_sec, 1, "on", n.pitch, n.velocity))
-        events.append((off_sec, 0, "off", n.pitch, 0))
+        events.append((on_sec, 1, "on", n.pitch, n.velocity, n.channel))
+        events.append((off_sec, 0, "off", n.pitch, 0, n.channel))
+    channels = sorted({n.channel for n in notes})
 
     events.sort(key=lambda e: (e[0], e[1]))
 
@@ -119,7 +120,7 @@ def stream_notes(
         while True:
             cycle_start = time.perf_counter()
 
-            for event_sec, _ord, etype, pitch, velocity in events:
+            for event_sec, _ord, etype, pitch, velocity, channel in events:
                 if stop_event is not None and stop_event.is_set():
                     return messages_sent
 
@@ -137,9 +138,13 @@ def stream_notes(
 
                 # Dispatch message
                 if etype == "on":
-                    msg = mido.Message("note_on", note=pitch, velocity=velocity)
+                    msg = mido.Message(
+                        "note_on", channel=channel, note=pitch, velocity=velocity
+                    )
                 else:
-                    msg = mido.Message("note_off", note=pitch, velocity=0)
+                    msg = mido.Message(
+                        "note_off", channel=channel, note=pitch, velocity=0
+                    )
 
                 port.send(msg)
                 messages_sent += 1
@@ -160,7 +165,8 @@ def stream_notes(
     except KeyboardInterrupt:
         pass
     finally:
-        stop_all_notes(port)
+        for channel in channels:
+            stop_all_notes(port, channel=channel)
         if close_port_on_exit:
             try:
                 port.close()
@@ -178,10 +184,15 @@ def stream_progression(
 ) -> ResolvedProgression:
     """
     Convenience function: resolves a GenerationRequest and streams it in real-time.
+    Bass and melody parts, if requested, play on their own MIDI channels.
     """
     resolved = resolve_progression_notes(request)
+    notes = list(resolved.notes)
+    for part in resolved.parts:
+        notes.extend(part.notes)
+    notes.sort(key=lambda n: (n.start_beat, n.channel, n.pitch))
     stream_notes(
-        notes=resolved.notes,
+        notes=notes,
         bpm=request.bpm,
         total_beats=resolved.total_beats,
         port_name=port_name,
