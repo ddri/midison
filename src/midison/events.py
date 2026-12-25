@@ -10,7 +10,7 @@ AbletonOSC direct clip injection, and Max for Live MIDI Tools.
 from __future__ import annotations
 
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from midison.grooves import get_groove, select_voices, tile_groove_pulses
@@ -26,6 +26,7 @@ from midison.voicings import apply_voicing
 
 if TYPE_CHECKING:
     from midison.midi_writer import ChordSpec, GenerationRequest, HumanizeSpec
+    from midison.parts import Part
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,7 @@ class TimedNote:
     start_beat: float
     duration_beats: float
     velocity: int = 80
+    channel: int = 0  # 0-indexed MIDI channel; chords 0, bass 1, melody 2
 
 
 @dataclass(frozen=True)
@@ -45,6 +47,7 @@ class ResolvedProgression:
     notes: list[TimedNote]
     resolved_metadata: list[dict]
     total_beats: float
+    parts: list[Part] = field(default_factory=list)  # bass / melody, if requested
 
 
 def _clamp_to_max_octave(notes: list[int], max_octave: int) -> list[int]:
@@ -80,6 +83,9 @@ class VoicedChord:
     parsed: ParsedNumeral
     notes: list[int]
     start_beat: float
+    root_pc: int
+    bass_pc: int  # what a bass player plays: slash bass, named inversion, or root
+    chord_pcs: tuple[int, ...]  # chord tones in order root, 3rd, 5th, ...
 
 
 @dataclass(frozen=True)
@@ -120,7 +126,19 @@ def resolve_chords(request: GenerationRequest) -> ResolvedChords:
         )
         if spec.inversion is not None:
             parsed.inversion = spec.inversion
+        # The inversion the user named (in the numeral or the spec), before
+        # voice leading may pick a different one for the keyboard voicing.
+        named_inversion = parsed.inversion
         chord = build_chord(parsed, key_pc, request.scale_type, octave=request.octave)
+        chord_pcs = chord.pitch_classes
+        if chord.bass_pc is not None and chord_pcs[0] != chord.root_pc:
+            chord_pcs = chord_pcs[1:]  # drop a slash bass that isn't a chord tone
+        if chord.bass_pc is not None:
+            bass_pc = chord.bass_pc
+        elif named_inversion > 0:
+            bass_pc = chord_pcs[min(named_inversion, len(chord_pcs) - 1)]
+        else:
+            bass_pc = chord.root_pc
 
         if request.voice_lead and previous_voiced is not None:
             candidates = build_candidates(
@@ -149,7 +167,15 @@ def resolve_chords(request: GenerationRequest) -> ResolvedChords:
         voiced = _clamp_to_max_octave(voiced, request.max_octave)
 
         chords.append(
-            VoicedChord(spec=spec, parsed=parsed, notes=voiced, start_beat=beat)
+            VoicedChord(
+                spec=spec,
+                parsed=parsed,
+                notes=voiced,
+                start_beat=beat,
+                root_pc=chord.root_pc,
+                bass_pc=bass_pc,
+                chord_pcs=chord_pcs,
+            )
         )
         previous_voiced = voiced
         beat += spec.duration_beats
@@ -256,8 +282,11 @@ def resolve_progression_notes(request: GenerationRequest) -> ResolvedProgression
     # Sort notes by start_beat, then pitch
     timed_notes.sort(key=lambda n: (n.start_beat, n.pitch))
 
+    from midison.parts import resolve_parts
+
     return ResolvedProgression(
         notes=timed_notes,
         resolved_metadata=resolved.metadata,
         total_beats=resolved.total_beats,
+        parts=resolve_parts(request, resolved),
     )

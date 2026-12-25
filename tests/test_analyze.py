@@ -109,6 +109,36 @@ def test_round_trip_survives_patterns_and_voicings(
     assert [c.numeral for c in result.chords] == ["Imaj7", "vi7", "ii7", "V7"]
 
 
+@pytest.mark.parametrize("bass", ["root", "root_fifth", "octave", "walking", "pedal"])
+def test_bass_and_melody_parts_do_not_change_the_chords(tmp_path, bass):
+    chords = parse_progression_string("Imaj7 - vi7 - ii7 - V7")
+    request = GenerationRequest(
+        key_center="C",
+        scale_type="major",
+        bpm=100,
+        chords=chords,
+        seed=3,
+        bass=bass,
+        melody=True,
+        filename=f"parts_{bass}",
+    )
+    path = generate(request, tmp_path).filepath
+    result = analyze_midi_file(path)
+    assert result.key_center == "C"
+    assert [c.numeral for c in result.chords] == ["Imaj7", "vi7", "ii7", "V7"]
+    assert any("single-line" in w for w in result.warnings)
+
+
+def test_files_of_only_single_lines_are_still_analysed():
+    # A bass line alone: no polyphonic part to prefer, so every note counts.
+    notes = [
+        NoteEvent(pitch=p, start=float(i), end=i + 1.0, part=1)
+        for i, p in enumerate((36, 40, 43, 40))
+    ]
+    result = analyze_notes(notes)
+    assert [c.numeral for c in result.chords] == ["I"]
+
+
 def test_ii_v_i_progression_string(tmp_path):
     path = _generate(tmp_path, "ii7 - V7 - Imaj7")
     result = analyze_midi_file(path)

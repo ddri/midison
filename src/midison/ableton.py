@@ -262,11 +262,16 @@ class AbletonClient:
         clip_index: int | None = None,
         fire: bool = True,
         sync_session: bool = True,
+        part_tracks: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         """
         Resolve a chord progression and inject it directly into an Ableton Live clip slot.
         If track_index or clip_index is None, automatically queries the active Ableton
         session to inject into the currently selected track and clip slot.
+
+        Bass and melody parts go into the same clip slot on the tracks named in
+        part_tracks (e.g. {"bass": 1}). A part without a track is not injected,
+        so Midison never writes over a track the user did not point it at.
         """
         session_synced = False
         target_track = track_index
@@ -294,11 +299,26 @@ class AbletonClient:
         # 2. Add all voice-led and grooved notes
         self.add_notes(target_track, target_clip, resolved.notes)
 
-        # 3. Optionally launch/fire the clip
+        # 3. Bass / melody onto the tracks the caller named.
+        part_tracks = part_tracks or {}
+        injected_parts: dict[str, int] = {}
+        skipped_parts: list[str] = []
+        for part in resolved.parts:
+            track = part_tracks.get(part.name)
+            if track is None:
+                skipped_parts.append(part.name)
+                continue
+            self.create_clip(track, target_clip, resolved.total_beats)
+            self.add_notes(track, target_clip, part.notes)
+            injected_parts[part.name] = track
+
+        # 4. Optionally launch/fire the clips
         if fire:
             self.fire_clip(target_track, target_clip)
+            for track in injected_parts.values():
+                self.fire_clip(track, target_clip)
 
-        return {
+        result: dict[str, Any] = {
             "status": "success",
             "track_index": target_track,
             "clip_index": target_clip,
@@ -308,6 +328,10 @@ class AbletonClient:
             "fired": fire,
             "session_synced": session_synced,
         }
+        if resolved.parts:
+            result["parts"] = injected_parts
+            result["parts_not_injected"] = skipped_parts
+        return result
 
 
 def find_ableton_remote_scripts_dir() -> Path:

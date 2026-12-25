@@ -65,6 +65,7 @@ class NoteEvent:
     pitch: int
     start: float  # beats
     end: float  # beats
+    part: int = 0  # track/channel the note came from; see _chord_parts
 
 
 @dataclass
@@ -168,7 +169,7 @@ def read_midi_notes(path: str | Path) -> MidiContents:
     time_sig = "4/4"
     open_notes: dict[tuple[int, int], list[int]] = {}
     notes: list[NoteEvent] = []
-    for track in mid.tracks:
+    for track_index, track in enumerate(mid.tracks):
         tick = 0
         for msg in track:
             tick += msg.time
@@ -185,9 +186,47 @@ def read_midi_notes(path: str | Path) -> MidiContents:
                 elif open_notes.get(k):
                     start = open_notes[k].pop(0)
                     if tick > start:
-                        notes.append(NoteEvent(msg.note, start / tpb, tick / tpb))
+                        notes.append(
+                            NoteEvent(
+                                msg.note,
+                                start / tpb,
+                                tick / tpb,
+                                part=track_index * 16 + msg.channel,
+                            )
+                        )
     notes.sort(key=lambda n: (n.start, n.pitch))
     return MidiContents(notes=notes, bpm=bpm, time_signature=time_sig)
+
+
+def _max_polyphony(notes: list[NoteEvent]) -> int:
+    events = sorted([(n.start, 1) for n in notes] + [(n.end, -1) for n in notes])
+    level = peak = 0
+    for _, delta in events:  # ends sort before starts at the same time
+        level += delta
+        peak = max(peak, level)
+    return peak
+
+
+def _chord_parts(notes: list[NoteEvent]) -> tuple[list[NoteEvent], int]:
+    """
+    Keep the parts that play chords, dropping single-line parts.
+
+    A bassline or a melody adds passing tones and pedal notes that blur the
+    harmony, so when a file has at least one part that sounds three or more
+    notes at once, only those parts are read for chords. A file made only of
+    single lines is read whole. Returns the notes kept and how many parts
+    were dropped.
+    """
+    by_part: dict[int, list[NoteEvent]] = {}
+    for n in notes:
+        by_part.setdefault(n.part, []).append(n)
+    if len(by_part) < 2:
+        return notes, 0
+    chordal = {p for p, ns in by_part.items() if _max_polyphony(ns) >= 3}
+    if not chordal or len(chordal) == len(by_part):
+        return notes, 0
+    kept = [n for n in notes if n.part in chordal]
+    return kept, len(by_part) - len(chordal)
 
 
 # ---------------------------------------------------------------------------
@@ -483,6 +522,8 @@ def analyze_notes(
             f"Invalid scale_type: {scale_type!r}. Valid options: {sorted(MODE_INTERVALS)}"
         )
     tonic_forced = parse_pitch_class(key_center) if key_center is not None else None
+    notes_in = len(notes)
+    notes, dropped_parts = _chord_parts(notes)
 
     num, den = (int(x) for x in time_signature.split("/"))
     bar_beats = num * 4 / den
@@ -533,6 +574,11 @@ def analyze_notes(
         for s, _, t, m in ranked[1:4]
     ]
     warnings = []
+    if dropped_parts:
+        warnings.append(
+            f"Read chords from the chord part(s) only; ignored {dropped_parts} "
+            "single-line part(s) such as a bassline or melody."
+        )
     if any(c.quality == "dim7" for c in chords):
         warnings.append(
             "Fully-diminished sevenths are written '°7', which Midison generates "
@@ -545,7 +591,7 @@ def analyze_notes(
         alternative_keys=alternatives,
         chords=chords,
         time_signature=time_signature,
-        notes_analyzed=len(notes),
+        notes_analyzed=notes_in,
         warnings=warnings,
     )
 
